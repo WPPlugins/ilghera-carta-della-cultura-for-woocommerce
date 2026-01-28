@@ -255,3 +255,198 @@ var wccdc_exclude_shipping = function() {
 
 }
 wccdc_exclude_shipping();
+
+/**
+ * Gestione campo ISBN nella pagina opzioni
+ *
+ * @return void
+ */
+var wccdc_isbn_field = function() {
+    jQuery(function($){
+        $(document).ready(function() {
+            
+            // Mostra/nascondi sezione personalizzata in base alla fonte principale
+            $('input[name="wccdc-isbn-primary-source"]').on('change', function() {
+                var selected = $(this).val();
+                if (selected === 'custom') {
+                    $('#wccdc-custom-isbn-section').show();
+                } else {
+                    $('#wccdc-custom-isbn-section').hide();
+                }
+            });
+            
+            // Mostra/nascondi al caricamento della pagina
+            $(document).ready(function() {
+                var selected = $('input[name="wccdc-isbn-primary-source"]:checked').val();
+                if (selected === 'custom') {
+                    $('#wccdc-custom-isbn-section').show();
+                }
+            });
+            
+            // Mostra/nascondi campo manuale quando cambia la selezione
+            $('select.wccdc-isbn-field').on('change', function() {
+                if ($(this).val() === 'custom') {
+                    $('#wccdc-custom-isbn-field').show();
+                } else {
+                    $('#wccdc-custom-isbn-field').hide();
+                }
+            });
+            
+            // Aggiorna il dropdown quando cambia la fonte ISBN (meta/attribute)
+            $('input[name="wccdc-isbn-source"]').on('change', function() {
+                var source = $(this).val();
+
+                // Se è in modalità preview (versione free), aggiorna la select localmente
+                if ($(this).hasClass('wccdc-preview-only')) {
+                    var $select = $('select.wccdc-isbn-field');
+                    var candidates = wccdcData.isbnCandidates || {};
+                    var i18n = wccdcData.i18n || {};
+
+                    // Ricostruisci la select
+                    $select.empty();
+                    $select.append('<option value="none">' + (i18n.noneOption || 'Nessuno') + '</option>');
+
+                    if (source === 'meta' && candidates.meta && candidates.meta.length > 0) {
+                        var $optgroup = $('<optgroup label="' + (i18n.metaGroup || 'Campi personalizzati') + '"></optgroup>');
+                        candidates.meta.forEach(function(metaKey) {
+                            $optgroup.append('<option value="meta:' + metaKey + '">' + metaKey + '</option>');
+                        });
+                        $select.append($optgroup);
+                    } else if (source === 'attribute' && candidates.attribute) {
+                        var $optgroup = $('<optgroup label="' + (i18n.attributeGroup || 'Attributi di prodotto') + '"></optgroup>');
+                        for (var taxonomy in candidates.attribute) {
+                            var data = candidates.attribute[taxonomy];
+                            var label = data.label || taxonomy;
+                            $optgroup.append('<option value="attribute:' + taxonomy + '">' + label + '</option>');
+                        }
+                        $select.append($optgroup);
+                    }
+
+                    $select.append('<option value="custom">' + (i18n.customOption || 'Inserisci manualmente') + '</option>');
+                    return;
+                }
+                // Ricarica la pagina per aggiornare il dropdown con i campi corretti
+                // Invia il form per salvare la selezione
+                var $form = $('form[name="wccdc-options"]');
+                if ($form.length === 0) {
+                    $form = $('form.wccdc-options');
+                }
+                // Assicurati che il nonce sia presente
+                if ($form.find('input[name="wccdc-settings-nonce"]').length === 0) {
+                    $form.append('<input type="hidden" name="wccdc-settings-nonce" value="' + (wccdcData.settingsNonce || '') + '">');
+                }
+                // Aggiungi un campo nascosto per indicare che stiamo cambiando solo la fonte
+                $form.append('<input type="hidden" name="wccdc-isbn-source-temp" value="' + source + '">');
+                // Aggiungi un campo per forzare il refresh senza cache
+                $form.append('<input type="hidden" name="wccdc-force-refresh" value="1">');
+                // Invia il form
+                $form.submit();
+            });
+            
+            // Riesamina campi ISBN (disabilitato in versione free)
+            $('#wccdc-rescan-isbn').on('click', function(e) {
+                e.preventDefault();
+
+                // Se il pulsante è disabilitato (classe wccdc-disabled), mostra messaggio premium
+                if ($(this).hasClass('wccdc-disabled')) {
+                    var $message = $('#wccdc-rescan-message');
+                    $message.html('<span style="color:#d63638;">' +
+                        (wccdcData.premiumMessage || 'Passa a Premium per utilizzare i campi personalizzati.') +
+                        '</span>');
+                    // Nascondi il messaggio dopo 3 secondi
+                    setTimeout(function() {
+                        $message.fadeOut(300, function() {
+                            $message.html('').show();
+                        });
+                    }, 3000);
+                    return;
+                }
+                
+                var $button = $(this);
+                var $spinner = $button.next('.spinner');
+                var $message = $('#wccdc-rescan-message');
+                
+                // Verifica che wccdcData sia disponibile
+                if (typeof wccdcData === 'undefined' || !wccdcData.rescanIsbnNonce) {
+                    $message.html('<span style="color:#dc3232;">Errore: configurazione non disponibile. Ricarica la pagina.</span>');
+                    return;
+                }
+                
+                $spinner.addClass('is-active');
+                $message.text('');
+                
+                $.ajax({
+                    url: ajaxurl,
+                    type: 'POST',
+                    data: {
+                        action: 'wccdc_rescan_isbn',
+                        nonce: wccdcData.rescanIsbnNonce
+                    },
+                    success: function(response) {
+                        $spinner.removeClass('is-active');
+                        if (response.success) {
+                            $message.html('<span style="color:#46b450;">' + response.data.message + '</span>');
+                            // Ricarica la pagina dopo 1.5 secondi
+                            setTimeout(function() {
+                                location.reload();
+                            }, 1500);
+                        } else {
+                            $message.html('<span style="color:#dc3232;">' + response.data.message + '</span>');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        $spinner.removeClass('is-active');
+                        $message.html('<span style="color:#dc3232;">Errore durante la scansione: ' + error + '</span>');
+                        console.error('AJAX Error:', status, error);
+                    }
+                });
+            });
+            
+            // Rimuovi campo manuale (link)
+            $('#wccdc-remove-manual-link').on('click', function(e) {
+                e.preventDefault();
+                
+                var $link = $(this);
+                var $spinner = $link.next('.spinner');
+                var $message = $('#wccdc-remove-message');
+                
+                // Verifica che wccdcData sia disponibile
+                if (typeof wccdcData === 'undefined' || !wccdcData.removeManualFieldNonce) {
+                    $message.html('<span style="color:#dc3232;">Errore: configurazione non disponibile. Ricarica la pagina.</span>');
+                    return;
+                }
+                
+                $spinner.addClass('is-active');
+                $message.text('');
+                
+                $.ajax({
+                    url: ajaxurl,
+                    type: 'POST',
+                    data: {
+                        action: 'wccdc_remove_manual_field',
+                        nonce: wccdcData.removeManualFieldNonce
+                    },
+                    success: function(response) {
+                        $spinner.removeClass('is-active');
+                        if (response.success) {
+                            $message.html('<span style="color:#46b450;">' + response.data.message + '</span>');
+                            // Ricarica la pagina dopo 1.5 secondi
+                            setTimeout(function() {
+                                location.reload();
+                            }, 1500);
+                        } else {
+                            $message.html('<span style="color:#dc3232;">' + response.data.message + '</span>');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        $spinner.removeClass('is-active');
+                        $message.html('<span style="color:#dc3232;">Errore durante la rimozione: ' + error + '</span>');
+                        console.error('AJAX Error:', status, error);
+                    }
+                });
+            });
+            
+        });
+    });
+}
+wccdc_isbn_field();

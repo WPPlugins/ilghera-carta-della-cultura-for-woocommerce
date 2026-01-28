@@ -34,10 +34,14 @@ class WCCDC_Admin {
 		$this->sandbox = get_option( 'wccdc-sandbox' );
 
 		add_action( 'admin_init', array( $this, 'wccdc_save_settings' ) );
+		add_action( 'admin_init', array( $this, 'generate_cert_request' ) );
+		add_action( 'admin_init', array( $this, 'scan_isbn_fields' ) );
 		add_action( 'admin_menu', array( $this, 'register_options_page' ) );
 		add_action( 'wp_ajax_wccdc-delete-certificate', array( $this, 'delete_certificate_callback' ), 1 );
 		add_action( 'wp_ajax_wccdc-add-cat', array( $this, 'add_cat_callback' ) );
 		add_action( 'wp_ajax_wccdc-sandbox', array( $this, 'sandbox_callback' ) );
+		add_action( 'wp_ajax_wccdc_rescan_isbn', array( $this, 'rescan_isbn_callback' ) );
+		add_action( 'wp_ajax_wccdc_remove_manual_field', array( $this, 'remove_manual_field_callback' ) );
 	}
 
 	/**
@@ -188,7 +192,7 @@ class WCCDC_Admin {
 		exit;
 	}
 
-    /**
+	/**
 	 * Pulsante call to action Premium
 	 *
 	 * @param bool $no_margin aggiunge la classe CSS con true.
@@ -203,6 +207,115 @@ class WCCDC_Admin {
 
 		return $output;
 
+	}
+
+	/**
+	 * Trasforma il contenuto di un certificato .pem in .der
+	 *
+	 * @param  string $pem_data il certificato .pem.
+	 *
+	 * @return string
+	 */
+	public function pem2der( $pem_data ) {
+
+		$begin    = '-----BEGIN CERTIFICATE REQUEST-----';
+		$end      = '-----END CERTIFICATE REQUEST-----';
+		$pem_data = substr( $pem_data, strpos( $pem_data, $begin ) + strlen( $begin ) );
+		$pem_data = substr( $pem_data, 0, strpos( $pem_data, $end ) );
+		$der      = base64_decode( $pem_data );
+
+		return $der;
+	}
+
+	/**
+	 * Download della richiesta di certificato da utilizzare sul portale Carta della Cultura
+	 * Se non presenti, genera la chiave e la richiesta di certificato .der,
+	 *
+	 * @return void
+	 */
+	public function generate_cert_request() {
+
+		if ( isset( $_POST['wccdc-generate-der-hidden'], $_POST['wccdc-generate-der-nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wccdc-generate-der-nonce'] ) ), 'wccdc-generate-der' ) ) {
+
+			/*Crea il file .der*/
+			$country_name             = isset( $_POST['countryName'] ) ? sanitize_text_field( wp_unslash( $_POST['countryName'] ) ) : '';
+			$state_or_provice_name    = isset( $_POST['stateOrProvinceName'] ) ? sanitize_text_field( wp_unslash( $_POST['stateOrProvinceName'] ) ) : '';
+			$locality_name            = isset( $_POST['localityName'] ) ? sanitize_text_field( wp_unslash( $_POST['localityName'] ) ) : '';
+			$organization_name        = isset( $_POST['organizationName'] ) ? sanitize_text_field( wp_unslash( $_POST['organizationName'] ) ) : '';
+			$organizational_unit_name = isset( $_POST['organizationalUnitName'] ) ? sanitize_text_field( wp_unslash( $_POST['organizationalUnitName'] ) ) : '';
+			$common_name              = isset( $_POST['commonName'] ) ? sanitize_text_field( wp_unslash( $_POST['commonName'] ) ) : '';
+			$email_address            = isset( $_POST['emailAddress'] ) ? sanitize_text_field( wp_unslash( $_POST['emailAddress'] ) ) : '';
+			$wccdc_password            = isset( $_POST['wccdc-password'] ) ? sanitize_text_field( wp_unslash( $_POST['wccdc-password'] ) ) : '';
+
+			/*Salvo passw nel db*/
+			if ( $wccdc_password ) {
+				update_option( 'wccdc-password', base64_encode( $wccdc_password ) );
+			}
+
+			$dn = array(
+				'countryName'            => $country_name,
+				'stateOrProvinceName'    => $state_or_provice_name,
+				'localityName'           => $locality_name,
+				'organizationName'       => $organization_name,
+				'organizationalUnitName' => $organizational_unit_name,
+				'commonName'             => $common_name,
+				'emailAddress'           => $email_address,
+			);
+
+			/*Genera la private key*/
+			$privkey = openssl_pkey_new(
+				array(
+					'private_key_bits' => 2048,
+					'private_key_type' => OPENSSL_KEYTYPE_RSA,
+				)
+			);
+
+			/*Genera ed esporta la richiesta di certificato .pem*/
+			$csr = openssl_csr_new( $dn, $privkey, array( 'digest_alg' => 'sha256' ) );
+			openssl_csr_export_to_file( $csr, WCCDC_PRIVATE . 'files/certificate-request.pem' );
+
+			/*Trasforma la richiesta di certificato in .der*/
+			$csr_der = $this->pem2der( file_get_contents( WCCDC_PRIVATE . 'files/certificate-request.pem' ) );
+
+			/*Preparo il backup*/
+			$bu_folder            = WCCDC_PRIVATE . 'files/backups/';
+			$bu_new_folder_name   = count( glob( $bu_folder . '*', GLOB_ONLYDIR ) ) + 1;
+			$bu_new_folder_create = wp_mkdir_p( trailingslashit( $bu_folder . $bu_new_folder_name ) );
+
+			/*Salvo file di backup*/
+			if ( $bu_new_folder_create ) {
+
+				/*Esporta la richiesta di certificato .der*/
+				file_put_contents( WCCDC_PRIVATE . 'files/backups/' . $bu_new_folder_name . '/certificate-request.der', $csr_der );
+
+				/*Esporta la private key*/
+				openssl_pkey_export_to_file( $privkey, WCCDC_PRIVATE . 'files/backups/' . $bu_new_folder_name . '/key.der' );
+
+			}
+
+			/*Esporta la richiesta di certificato .der*/
+			file_put_contents( WCCDC_PRIVATE . 'files/certificate-request.der', $csr_der );
+
+			/*Esporta la private key*/
+			openssl_pkey_export_to_file( $privkey, WCCDC_PRIVATE . 'files/key.der' );
+
+			/*Download file .der*/
+			$cert_req_url = WCCDC_PRIVATE . 'files/certificate-request.der';
+
+			if ( $cert_req_url ) {
+				header( 'Content-Description: File Transfer' );
+				header( 'Content-Type: application/octet-stream' );
+				header( 'Content-Transfer-Encoding: binary' );
+				header( 'Content-disposition: attachment; filename="' . basename( $cert_req_url ) . '"' );
+				header( 'Expires: 0' );
+				header( 'Cache-Control: must-revalidate' );
+				header( 'Pragma: public' );
+
+				readfile( $cert_req_url );
+
+				exit;
+			}
+		}
 	}
 
 	/**
@@ -250,21 +363,201 @@ class WCCDC_Admin {
 	}
 
 	/**
+	 * Scansiona i prodotti per identificare campi meta e attributi che potrebbero contenere ISBN
+	 *
+	 * @return void
+	 */
+	public function scan_isbn_fields() {
+		// Esegui la scansione solo una volta al giorno
+		$last_scan = get_option( 'wccdc-isbn-scan-timestamp', 0 );
+		if ( time() - $last_scan < DAY_IN_SECONDS ) {
+			return;
+		}
+
+		global $wpdb;
+
+		$candidates = array();
+
+		// 1. Cerca nei CUSTOM FIELDS (post_meta) che contengono "ISBN" nel nome (case insensitive)
+		$meta_keys = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT pm.meta_key
+				 FROM {$wpdb->postmeta} pm
+				 INNER JOIN {$wpdb->posts} p ON pm.post_id = p.ID
+				 WHERE p.post_type = 'product'
+				   AND LOWER(pm.meta_key) LIKE %s
+				 ORDER BY pm.meta_key",
+				'%isbn%'
+			)
+		);
+
+		foreach ( $meta_keys as $meta_key ) {
+			// Cerca un valore di esempio reale usando i metodi CRUD di WooCommerce
+			$example_value = '';
+			
+			// Ottieni un prodotto che ha questo meta
+			$products = wc_get_products(array(
+				'limit'    => 1,
+				'meta_key' => $meta_key,
+				'return'   => 'ids',
+			));
+			
+			if (!empty($products)) {
+				$product = wc_get_product($products[0]);
+				if ($product) {
+					$example_value = $product->get_meta($meta_key);
+				}
+			}
+			
+			// Mostra solo il nome del campo meta, senza parentesi
+			$candidates['meta'][ $meta_key ] = array(
+				'sample' => $meta_key,
+				'count'  => 0,
+				'type'   => 'meta',
+				'forced' => true,
+			);
+		}
+
+		// 2. Cerca negli ATTRIBUTI DI PRODOTTO (tassonomie)
+		$attribute_taxonomies = wc_get_attribute_taxonomies();
+		
+		foreach ( $attribute_taxonomies as $tax ) {
+			$taxonomy_name = wc_attribute_taxonomy_name( $tax->attribute_name );
+			
+			// PRIMA REGOLA: Se il nome dell'attributo contiene "ISBN" (case-insensitive), aggiungilo automaticamente
+			$attribute_name_lower = strtolower( $tax->attribute_name );
+			$attribute_label_lower = strtolower( $tax->attribute_label );
+			
+			if ( false !== strpos( $attribute_name_lower, 'isbn' ) || false !== strpos( $attribute_label_lower, 'isbn' ) ) {
+				// Aggiungi automaticamente senza controllare i valori
+				$candidates['attribute'][ $taxonomy_name ] = array(
+					'sample' => '(Attributo con nome contenente ISBN)',
+					'count'  => 0,
+					'type'   => 'attribute',
+					'label'  => $tax->attribute_label ? $tax->attribute_label : $tax->attribute_name,
+					'forced' => true, // Flag per indicare che è stato aggiunto forzatamente
+				);
+				continue; // Passa al prossimo attributo
+			}
+			
+			// SECONDA REGOLA: Controlla i valori come prima
+			// Ottieni alcuni termini di questa tassonomia
+			$terms = get_terms( array(
+				'taxonomy'   => $taxonomy_name,
+				'hide_empty' => false,
+				'number'     => 5,
+			) );
+			
+			if ( is_wp_error( $terms ) || empty( $terms ) ) {
+				continue;
+			}
+			
+			$isbn_count = 0;
+			$total_count = count( $terms );
+			$sample_values = array();
+			
+			foreach ( $terms as $term ) {
+				$sample_values[] = $term->name;
+				$clean_value = preg_replace( '/[^0-9]/', '', $term->name );
+				if ( preg_match( '/^[0-9]{13}$/', $clean_value ) ) {
+					$isbn_count++;
+				}
+			}
+			
+			// Se almeno il 50% dei campioni sembra ISBN, aggiungi ai candidati
+			if ( $total_count > 0 && ( $isbn_count / $total_count ) >= 0.5 ) {
+				$candidates['attribute'][ $taxonomy_name ] = array(
+					'sample' => $sample_values[0] ?? '',
+					'count'  => $isbn_count,
+					'type'   => 'attribute',
+					'label'  => $tax->attribute_label ? $tax->attribute_label : $tax->attribute_name,
+				);
+			}
+		}
+
+		// DEBUG: Log per vedere cosa è stato trovato
+		error_log('WCCDC ISBN Scan Results: ' . print_r($candidates, true));
+		
+		// Non aggiungere più campi comuni se non trovati
+		// La select mostrerà solo "Nessuno" e "Inserisci manualmente"
+
+		// Salva i candidati trovati
+		update_option( 'wccdc-isbn-candidates', $candidates );
+		update_option( 'wccdc-isbn-scan-timestamp', time() );
+	}
+
+	/**
 	 * Pagina opzioni plugin
 	 *
 	 * @return void
 	 */
 	public function wccdc_settings() {
+		// Gestione salvataggio immediato quando si cambia fonte ISBN (deve essere PRIMA di qualsiasi output)
+		if ( isset( $_POST['wccdc-isbn-source-temp'] ) ) {
+			$wccdc_isbn_source_temp = sanitize_text_field( wp_unslash( $_POST['wccdc-isbn-source-temp'] ) );
+
+			// Ottieni il campo ISBN attualmente salvato
+			$current_isbn_field = get_option( 'wccdc-isbn-field', 'none' );
+			
+			// Se il campo attuale appartiene all'altra fonte, reimposta a "none"
+			if ( $current_isbn_field !== 'none' && $current_isbn_field !== 'custom' ) {
+				$current_source = '';
+				if ( strpos( $current_isbn_field, 'meta:' ) === 0 ) {
+					$current_source = 'meta';
+				} elseif ( strpos( $current_isbn_field, 'attribute:' ) === 0 ) {
+					$current_source = 'attribute';
+				}
+				
+				// Se il campo salvato appartiene a una fonte diversa da quella selezionata, reimposta
+				if ( $current_source && $current_source !== $wccdc_isbn_source_temp ) {
+					update_option( 'wccdc-isbn-field', 'none' );
+				}
+			}
+			
+			update_option( 'wccdc-isbn-source', $wccdc_isbn_source_temp );
+			// Pulisci tutta la cache di WordPress per essere sicuri
+			wp_cache_flush();
+			// Reindirizza per evitare doppio invio, aggiungi timestamp per evitare cache
+			// Forza il refresh senza cache
+			wp_safe_redirect( admin_url( 'admin.php?page=wccdc-settings&ts=' . time() . '&changed=1&nocache=' . time() ) );
+			exit;
+		}
 
 		/*Recupero le opzioni salvate nel db*/
+		$premium_key               = get_option( 'wccdc-premium-key' );
 		$passphrase                = base64_decode( get_option( 'wccdc-password' ) );
 		$categories                = get_option( 'wccdc-categories' );
 		$tot_cats                  = $categories ? count( $categories ) : 0;
 		$wccdc_image                = get_option( 'wccdc-image' );
+		$wccdc_items_check          = get_option( 'wccdc-items-check' );
+		$wccdc_orders_on_hold       = get_option( 'wccdc-orders-on-hold' );
+		$wccdc_exclude_shipping     = get_option( 'wccdc-exclude-shipping' );
+		$wccdc_coupon               = get_option( 'wccdc-coupon' );
+		$wccdc_email_subject        = get_option( 'wccdc-email-subject' );
+		$wccdc_email_heading        = get_option( 'wccdc-email-heading' );
+		$wccdc_email_order_received = get_option( 'wccdc-email-order-received' );
+		$wccdc_email_order_failed   = get_option( 'wccdc-email-order-failed' );
+		$wccdc_isbn_field           = get_option( 'wccdc-isbn-field', 'none' );
 
 		echo '<div class="wrap">';
 			echo '<div class="wrap-left">';
 				echo '<h1>ilGhera Carta della Cultura for WooCommerce- ' . esc_html( __( 'Impostazioni', 'ilghera-carta-della-cultura-for-woocommerce' ) ) . '</h1>';
+
+				/*Premium key form*/
+				echo '<form method="post" action="">';
+					echo '<table class="form-table wccdc-table">';
+						echo '<th scope="row">' . esc_html__( 'Premium Key', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
+						echo '<td>';
+							echo '<input type="text" class="regular-text code" name="wccdc-premium-key" id="wccdc-premium-key" placeholder="' . esc_attr__( 'Inserisci la tua Premium Key', 'ilghera-carta-della-cultura-for-woocommerce' ) . '" value="' . esc_attr( $premium_key ) . '" />';
+							echo '<p class="description">' . wp_kses_post( __( 'Aggiungi la tua Premium Key e mantieni aggiornato <strong>ilGhera Carta della Cultura for Woocommerce - Premium</strong>.', 'ilghera-carta-della-cultura-for-woocommerce' ) ) . '</p>';
+
+							wp_nonce_field( 'wccdc-premium-key', 'wccdc-premium-key-nonce' );
+
+							echo '<input type="hidden" name="premium-key-sent" value="1" />';
+							echo '<input type="submit" class="button button-primary wccdc-button"" value="' . esc_html__( 'Salva ', 'ilghera-carta-della-cultura-for-woocommerce' ) . '" />';
+						echo '</td>';
+					echo '</table>';
+				echo '</form>';
 
 				/*Tabs*/
 				echo '<div class="icon32 icon32-woocommerce-settings" id="icon-woocommerce"></div>';
@@ -441,7 +734,7 @@ class WCCDC_Admin {
 					echo '<h3>' . esc_html__( 'Modalità Sandbox', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</h3>';
 				echo '<p class="description">';
 					/* Translators: the email address */
-					printf( wp_kses_post( __( 'Attiva questa funzionalità per testare buoni Carta della Cultura in un ambiente di prova.<br>Richiedi i buoni test scrivendo a <a href="%s">numeroverde@beniculturali.it</a>', 'ilghera-carta-della-cultura-for-woocommerce' ) ), 'mailto:numeroverde@beniculturali.it' );
+					printf( wp_kses_post( __( 'Attiva questa funzionalità per testare buoni Carta della Cultura in un ambiente di prova.<br>Richiedi i buoni test scrivendo a <a href="%s">cartadellacultura@sogei.it</a>', 'ilghera-carta-della-cultura-for-woocommerce' ) ), 'mailto:cartadellacultura@sogei.it' );
 				echo '</p>';
 
 					echo '<form name="wccdc-sandbox" class="wccdc-sandbox" method="post" enctype="multipart/form-data" action="">';
@@ -510,6 +803,145 @@ class WCCDC_Admin {
 									echo '</ul>';
 									echo '<input type="hidden" name="wccdc-tot-cats" class="wccdc-tot-cats" value="' . ( is_array( $categories ) ? esc_attr( count( $categories ) ) : 1 ) . '">';
 									echo '<p class="description">' . esc_html__( 'Seleziona le categorie di prodotti corrispondenti ai libri acquistabili con Carta della Cultura.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
+								echo '</td>';
+							echo '</tr>';
+
+							echo '<tr>';
+								echo '<th scope="row">' . esc_html__( 'Fonte ISBN', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
+								echo '<td>';
+									
+									$isbn_primary_source = get_option( 'wccdc-isbn-primary-source', 'wc_native' );
+									
+									echo '<div style="margin-bottom:15px;">';
+										echo '<label style="display:block; margin-bottom:10px;">';
+											echo '<input type="radio" name="wccdc-isbn-primary-source" value="wc_native"' . checked( $isbn_primary_source, 'wc_native', false ) . ' /> ';
+											echo '<strong>' . esc_html__( 'Usa il campo nativo di WooCommerce (raccomandato)', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</strong>';
+											echo '<br><span class="description" style="margin-left:22px;">' . esc_html__( 'Utilizza il campo "Global Unique Identifier" integrato in WooCommerce (disponibile nella scheda prodotto sotto Inventory).', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</span>';
+										echo '</label>';
+										
+										echo '<label style="display:block;">';
+											echo '<input type="radio" name="wccdc-isbn-primary-source" value="custom"' . checked( $isbn_primary_source, 'custom', false ) . ' /> ';
+											echo '<strong>' . esc_html__( 'Usa un campo personalizzato o attributo', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</strong>';
+											echo '<br><span class="description" style="margin-left:22px;">' . esc_html__( 'Scegli un campo meta o un attributo di prodotto che contiene l\'ISBN.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</span>';
+										echo '</label>';
+										
+									echo '</div>';
+									
+								echo '</td>';
+							echo '</tr>';
+							
+							// Sezione campi personalizzati/attributi (visibile solo se selezionata fonte "custom")
+							$show_custom_section = ( $isbn_primary_source === 'custom' );
+							echo '<tr id="wccdc-custom-isbn-section" style="' . ( $show_custom_section ? '' : 'display:none;' ) . '">';
+								echo '<th scope="row">' . esc_html__( 'Configurazione campo personalizzato', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
+								echo '<td>';
+	
+									$isbn_source = get_option( 'wccdc-isbn-source', 'meta' );
+									$wccdc_isbn_field = get_option( 'wccdc-isbn-field', 'none' );
+
+									echo '<div style="margin-bottom:15px;">';
+										echo '<label style="margin-right:20px;">';
+											echo '<input type="radio" name="wccdc-isbn-source" value="meta"' . checked( $isbn_source, 'meta', false ) . ' class="wccdc-preview-only" /> ';
+											echo esc_html__( 'Campo personalizzato (meta)', 'ilghera-carta-della-cultura-for-woocommerce' );
+										echo '</label>';
+										echo '<label>';
+											echo '<input type="radio" name="wccdc-isbn-source" value="attribute"' . checked( $isbn_source, 'attribute', false ) . ' class="wccdc-preview-only" /> ';
+											echo esc_html__( 'Attributo di prodotto', 'ilghera-carta-della-cultura-for-woocommerce' );
+										echo '</label>';
+										echo '<p class="description">' . esc_html__( 'Scegli il tipo di campo che contiene l\'ISBN nei tuoi prodotti.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
+									echo '</div>';
+									
+									// Ottieni i candidati trovati
+									$candidates = get_option( 'wccdc-isbn-candidates', array() );
+									$meta_candidates = isset( $candidates['meta'] ) ? $candidates['meta'] : array();
+									$attribute_candidates = isset( $candidates['attribute'] ) ? $candidates['attribute'] : array();
+									
+									echo '<select name="wccdc-isbn-field" class="wccdc-isbn-field wccdc-preview-only">';
+										echo '<option value="none"' . selected( $wccdc_isbn_field, 'none', false ) . '>' .
+											 esc_html__( 'Nessuno (non inviare ISBN)', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</option>';
+
+										// Mostra i campi in base alla fonte selezionata (come nel premium)
+										if ( $isbn_source === 'meta' ) {
+											// Campi meta
+											if ( ! empty( $meta_candidates ) ) {
+												echo '<optgroup label="' . esc_attr__( 'Campi personalizzati', 'ilghera-carta-della-cultura-for-woocommerce' ) . '">';
+												foreach ( $meta_candidates as $meta_key => $data ) {
+													$option_label = esc_html( $meta_key );
+													echo '<option value="meta:' . esc_attr( $meta_key ) . '"' . selected( $wccdc_isbn_field, 'meta:' . $meta_key, false ) . '>' .
+														 $option_label . '</option>';
+												}
+												echo '</optgroup>';
+											}
+										} elseif ( $isbn_source === 'attribute' ) {
+											// Attributi
+											if ( ! empty( $attribute_candidates ) ) {
+												echo '<optgroup label="' . esc_attr__( 'Attributi di prodotto', 'ilghera-carta-della-cultura-for-woocommerce' ) . '">';
+												foreach ( $attribute_candidates as $taxonomy => $data ) {
+													$label = isset( $data['label'] ) ? $data['label'] : $taxonomy;
+													$option_label = esc_html( $label );
+													echo '<option value="attribute:' . esc_attr( $taxonomy ) . '"' . selected( $wccdc_isbn_field, 'attribute:' . $taxonomy, false ) . '>' .
+														 $option_label . '</option>';
+												}
+												echo '</optgroup>';
+											}
+										}
+
+										// Opzione per inserire manualmente un campo non rilevato
+										echo '<option value="custom"' . selected( $wccdc_isbn_field, 'custom', false ) . '>' .
+											 esc_html__( 'Inserisci manualmente', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</option>';
+
+									echo '</select>';
+									
+									// Campo di testo per inserimento manuale
+									$show_custom_field = false;
+									$custom_field_value = '';
+									
+									if ( $wccdc_isbn_field === 'custom' ) {
+										$show_custom_field = true;
+										$custom_field_value = get_option( 'wccdc-custom-isbn-field-value', '' );
+									}
+									
+									echo '<div id="wccdc-custom-isbn-field" style="margin-top:10px;' . ( $show_custom_field ? '' : 'display:none;' ) . '">';
+										echo '<input type="text" name="wccdc-custom-isbn-field-value" value="' . 
+											 esc_attr( $custom_field_value ) . '" placeholder="' . 
+											 esc_attr__( 'es. isbn, codice_isbn, _isbn oppure pa_isbn', 'ilghera-carta-della-cultura-for-woocommerce' ) . '" disabled />';
+										echo '<p class="description">' . esc_html__( 'Inserisci il nome esatto del campo meta o dell\'attributo che contiene l\'ISBN', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
+									echo '</div>';
+									
+									// Scritta "Rimuovi campo manuale"
+									$is_manual_field = false;
+									$saved_source_for_custom = get_option( 'wccdc-isbn-source-for-custom', '' );
+									if ( ! empty( $wccdc_isbn_field ) && $wccdc_isbn_field !== 'none' && $wccdc_isbn_field !== 'custom' ) {
+										if ( strpos( $wccdc_isbn_field, 'meta:' ) !== 0 && strpos( $wccdc_isbn_field, 'attribute:' ) !== 0 ) {
+											if ( empty( $saved_source_for_custom ) || $isbn_source === $saved_source_for_custom ) {
+												$is_manual_field = true;
+											}
+										}
+									}
+									
+									if ( $is_manual_field ) {
+										echo '<div id="wccdc-remove-manual-field" style="margin-top:10px; margin-bottom:15px; display:none;">';
+											echo '<a href="#" id="wccdc-remove-manual-link" style="color:#dc3232; text-decoration:none;">' . 
+												 esc_html__( 'Rimuovi campo manuale', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</a>';
+											echo '<span class="spinner" style="float:none;margin-left:5px;"></span>';
+											echo '<span id="wccdc-remove-message" style="margin-left:10px;"></span>';
+										echo '</div>';
+									}
+									
+									echo '<p class="description">' . 
+										 esc_html__( 'Seleziona il campo che contiene il codice ISBN nei tuoi prodotti. Il plugin ha scansionato automaticamente i campi disponibili.', 'ilghera-carta-della-cultura-for-woocommerce' ) . 
+										 '</p>';
+									
+									// Pulsante per forzare una nuova scansione (mostra messaggio premium in free)
+									echo '<p>';
+										echo '<a href="#" id="wccdc-rescan-isbn" class="button button-secondary wccdc-disabled">' .
+											 esc_html__( 'Riesamina campi', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</a>';
+										echo '<span id="wccdc-rescan-message" style="margin-left:10px;"></span>';
+									echo '</p>';
+									
+									// Badge Premium
+									echo wp_kses_post( $this->get_go_premium( true ) );
+									
 								echo '</td>';
 							echo '</tr>';
 
@@ -586,10 +1018,8 @@ class WCCDC_Admin {
 							echo '<tr class="wccdc-email-order-failed wccdc-email-details">';
 								echo '<th scope="row">' . esc_html__( 'Ordine fallito', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
 								echo '<td>';
-										/* translators: %s: Checkout URL */
-										$default_order_failed_message = __( 'La validazione del buono Carta della Cultura ha restituito un errore e non è stato possibile completare l\'ordine, effettua il pagamento a <a href="%s">questo indirizzo</a>.', 'ilghera-carta-della-cultura-for-woocommerce' );
-										$placeholder_text = sprintf( $default_order_failed_message, '[checkout-url]' );
-										echo '<textarea cols="6" rows="6" class="regular-text" name="wccdc-email-order-failed" placeholder="' . esc_html( $placeholder_text ) . '" disabled></textarea>';
+										$default_order_failed_message = __( 'La validazone del buono Carta della Cultura ha restituito un errore e non è stato possibile completare l\'ordine, effettua il pagamento a <a href="[checkout-url]">questo indirizzo</a>.' );
+										echo '<textarea cols="6" rows="6" class="regular-text" name="wccdc-email-order-failed" placeholder="' . esc_html( $default_order_failed_message ) . '" disabled></textarea>';
 										echo '<p class="description">';
 											echo '<span class="shortcodes">';
 												echo '<code>[checkout-url]</code>';
@@ -611,10 +1041,40 @@ class WCCDC_Admin {
 			echo '</div>';
 
 			echo '<div class="wrap-right">';
+            echo '<iframe width="300" height="1300" scrolling="no" src="http://www.ilghera.com/images/wccdc-premium-iframe.html"></iframe>';
 			echo '</div>';
 			echo '<div class="clear"></div>';
 
 		echo '</div>';
+		
+		// Aggiungi nonce per le funzionalità AJAX ISBN
+		?>
+		<script type="text/javascript">
+		if (typeof wccdcData === 'undefined') {
+			var wccdcData = {};
+		}
+		wccdcData.rescanIsbnNonce = '<?php echo wp_create_nonce( 'wccdc-rescan-isbn' ); ?>';
+		wccdcData.removeManualFieldNonce = '<?php echo wp_create_nonce( 'wccdc-remove-manual-field' ); ?>';
+		wccdcData.settingsNonce = '<?php echo wp_create_nonce( 'wccdc-save-settings' ); ?>';
+		wccdcData.premiumMessage = '<?php echo esc_js( __( 'Passa a Premium per utilizzare i campi personalizzati.', 'ilghera-carta-della-cultura-for-woocommerce' ) ); ?>';
+		<?php
+		// Passa i candidati ISBN al JS per la versione free (anteprima)
+		$candidates = get_option( 'wccdc-isbn-candidates', array() );
+		$meta_candidates = isset( $candidates['meta'] ) ? $candidates['meta'] : array();
+		$attribute_candidates = isset( $candidates['attribute'] ) ? $candidates['attribute'] : array();
+		?>
+		wccdcData.isbnCandidates = {
+			meta: <?php echo wp_json_encode( array_keys( $meta_candidates ) ); ?>,
+			attribute: <?php echo wp_json_encode( $attribute_candidates ); ?>
+		};
+		wccdcData.i18n = {
+			noneOption: '<?php echo esc_js( __( 'Nessuno (non inviare ISBN)', 'ilghera-carta-della-cultura-for-woocommerce' ) ); ?>',
+			metaGroup: '<?php echo esc_js( __( 'Campi personalizzati', 'ilghera-carta-della-cultura-for-woocommerce' ) ); ?>',
+			attributeGroup: '<?php echo esc_js( __( 'Attributi di prodotto', 'ilghera-carta-della-cultura-for-woocommerce' ) ); ?>',
+			customOption: '<?php echo esc_js( __( 'Inserisci manualmente', 'ilghera-carta-della-cultura-for-woocommerce' ) ); ?>'
+		};
+		</script>
+		<?php
 
 	}
 
@@ -633,6 +1093,45 @@ class WCCDC_Admin {
 
 	}
 
+	/**
+	 * AJAX callback per riesaminare i campi ISBN
+	 *
+	 * @return void
+	 */
+	public function rescan_isbn_callback() {
+		if ( ! check_ajax_referer( 'wccdc-rescan-isbn', 'nonce', false ) ) {
+			wp_die( 'Nonce verification failed', 403 );
+		}
+		
+		// Forza una nuova scansione eliminando il timestamp
+		delete_option( 'wccdc-isbn-scan-timestamp' );
+		$this->scan_isbn_fields();
+		
+		wp_send_json_success( array(
+			'message' => __( 'Scansione completata. La pagina verrà ricaricata.', 'ilghera-carta-della-cultura-for-woocommerce' )
+		) );
+	}
+	
+	/**
+	 * AJAX callback per rimuovere un campo manuale
+	 *
+	 * @return void
+	 */
+	public function remove_manual_field_callback() {
+		if ( ! check_ajax_referer( 'wccdc-remove-manual-field', 'nonce', false ) ) {
+			wp_die( 'Nonce verification failed', 403 );
+		}
+		
+		// Reimposta il campo ISBN a "none"
+		update_option( 'wccdc-isbn-field', 'none' );
+		// Cancella la fonte salvata per il campo manuale
+		delete_option( 'wccdc-isbn-source-for-custom' );
+		
+		wp_send_json_success( array(
+			'message' => __( 'Campo manuale rimosso. La pagina verrà ricaricata.', 'ilghera-carta-della-cultura-for-woocommerce' )
+		) );
+	}
+	
 	/**
 	 * Salvataggio delle impostazioni dell'utente
 	 *
@@ -793,6 +1292,14 @@ class WCCDC_Admin {
 				update_option( 'wccdc-categories', $wccdc_categories );
 			}
 
+			/*Fonte principale ISBN - nella versione free solo wc_native */
+			$wccdc_isbn_primary_source = 'wc_native'; // Forzato a wc_native
+			update_option( 'wccdc-isbn-primary-source', $wccdc_isbn_primary_source );
+			
+			// Resetta le impostazioni personalizzate per evitare confusione
+			update_option( 'wccdc-isbn-field', 'none' );
+			delete_option( 'wccdc-isbn-source-for-custom' );
+			
 			/*Conversione in coupon*/
 			$wccdc_coupon = isset( $_POST['wccdc-coupon'] ) ? sanitize_text_field( wp_unslash( $_POST['wccdc-coupon'] ) ) : '';
 			update_option( 'wccdc-coupon', $wccdc_coupon );
