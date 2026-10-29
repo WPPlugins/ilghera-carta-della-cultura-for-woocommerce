@@ -34,7 +34,6 @@ class WCCDC_Admin {
 		$this->sandbox = get_option( 'wccdc-sandbox' );
 
 		add_action( 'admin_init', array( $this, 'wccdc_save_settings' ) );
-		add_action( 'admin_init', array( $this, 'generate_cert_request' ) );
 		add_action( 'admin_init', array( $this, 'scan_isbn_fields' ) );
 		add_action( 'admin_menu', array( $this, 'register_options_page' ) );
 		add_action( 'wp_ajax_wccdc-delete-certificate', array( $this, 'delete_certificate_callback' ), 1 );
@@ -207,115 +206,6 @@ class WCCDC_Admin {
 
 		return $output;
 
-	}
-
-	/**
-	 * Trasforma il contenuto di un certificato .pem in .der
-	 *
-	 * @param  string $pem_data il certificato .pem.
-	 *
-	 * @return string
-	 */
-	public function pem2der( $pem_data ) {
-
-		$begin    = '-----BEGIN CERTIFICATE REQUEST-----';
-		$end      = '-----END CERTIFICATE REQUEST-----';
-		$pem_data = substr( $pem_data, strpos( $pem_data, $begin ) + strlen( $begin ) );
-		$pem_data = substr( $pem_data, 0, strpos( $pem_data, $end ) );
-		$der      = base64_decode( $pem_data );
-
-		return $der;
-	}
-
-	/**
-	 * Download della richiesta di certificato da utilizzare sul portale Carta della Cultura
-	 * Se non presenti, genera la chiave e la richiesta di certificato .der,
-	 *
-	 * @return void
-	 */
-	public function generate_cert_request() {
-
-		if ( isset( $_POST['wccdc-generate-der-hidden'], $_POST['wccdc-generate-der-nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wccdc-generate-der-nonce'] ) ), 'wccdc-generate-der' ) ) {
-
-			/*Crea il file .der*/
-			$country_name             = isset( $_POST['countryName'] ) ? sanitize_text_field( wp_unslash( $_POST['countryName'] ) ) : '';
-			$state_or_provice_name    = isset( $_POST['stateOrProvinceName'] ) ? sanitize_text_field( wp_unslash( $_POST['stateOrProvinceName'] ) ) : '';
-			$locality_name            = isset( $_POST['localityName'] ) ? sanitize_text_field( wp_unslash( $_POST['localityName'] ) ) : '';
-			$organization_name        = isset( $_POST['organizationName'] ) ? sanitize_text_field( wp_unslash( $_POST['organizationName'] ) ) : '';
-			$organizational_unit_name = isset( $_POST['organizationalUnitName'] ) ? sanitize_text_field( wp_unslash( $_POST['organizationalUnitName'] ) ) : '';
-			$common_name              = isset( $_POST['commonName'] ) ? sanitize_text_field( wp_unslash( $_POST['commonName'] ) ) : '';
-			$email_address            = isset( $_POST['emailAddress'] ) ? sanitize_text_field( wp_unslash( $_POST['emailAddress'] ) ) : '';
-			$wccdc_password            = isset( $_POST['wccdc-password'] ) ? sanitize_text_field( wp_unslash( $_POST['wccdc-password'] ) ) : '';
-
-			/*Salvo passw nel db*/
-			if ( $wccdc_password ) {
-				update_option( 'wccdc-password', base64_encode( $wccdc_password ) );
-			}
-
-			$dn = array(
-				'countryName'            => $country_name,
-				'stateOrProvinceName'    => $state_or_provice_name,
-				'localityName'           => $locality_name,
-				'organizationName'       => $organization_name,
-				'organizationalUnitName' => $organizational_unit_name,
-				'commonName'             => $common_name,
-				'emailAddress'           => $email_address,
-			);
-
-			/*Genera la private key*/
-			$privkey = openssl_pkey_new(
-				array(
-					'private_key_bits' => 2048,
-					'private_key_type' => OPENSSL_KEYTYPE_RSA,
-				)
-			);
-
-			/*Genera ed esporta la richiesta di certificato .pem*/
-			$csr = openssl_csr_new( $dn, $privkey, array( 'digest_alg' => 'sha256' ) );
-			openssl_csr_export_to_file( $csr, WCCDC_PRIVATE . 'files/certificate-request.pem' );
-
-			/*Trasforma la richiesta di certificato in .der*/
-			$csr_der = $this->pem2der( file_get_contents( WCCDC_PRIVATE . 'files/certificate-request.pem' ) );
-
-			/*Preparo il backup*/
-			$bu_folder            = WCCDC_PRIVATE . 'files/backups/';
-			$bu_new_folder_name   = count( glob( $bu_folder . '*', GLOB_ONLYDIR ) ) + 1;
-			$bu_new_folder_create = wp_mkdir_p( trailingslashit( $bu_folder . $bu_new_folder_name ) );
-
-			/*Salvo file di backup*/
-			if ( $bu_new_folder_create ) {
-
-				/*Esporta la richiesta di certificato .der*/
-				file_put_contents( WCCDC_PRIVATE . 'files/backups/' . $bu_new_folder_name . '/certificate-request.der', $csr_der );
-
-				/*Esporta la private key*/
-				openssl_pkey_export_to_file( $privkey, WCCDC_PRIVATE . 'files/backups/' . $bu_new_folder_name . '/key.der' );
-
-			}
-
-			/*Esporta la richiesta di certificato .der*/
-			file_put_contents( WCCDC_PRIVATE . 'files/certificate-request.der', $csr_der );
-
-			/*Esporta la private key*/
-			openssl_pkey_export_to_file( $privkey, WCCDC_PRIVATE . 'files/key.der' );
-
-			/*Download file .der*/
-			$cert_req_url = WCCDC_PRIVATE . 'files/certificate-request.der';
-
-			if ( $cert_req_url ) {
-				header( 'Content-Description: File Transfer' );
-				header( 'Content-Type: application/octet-stream' );
-				header( 'Content-Transfer-Encoding: binary' );
-				header( 'Content-disposition: attachment; filename="' . basename( $cert_req_url ) . '"' );
-				header( 'Expires: 0' );
-				header( 'Cache-Control: must-revalidate' );
-				header( 'Pragma: public' );
-
-				readfile( $cert_req_url );
-
-				exit;
-			}
-		}
 	}
 
 	/**
@@ -640,6 +530,7 @@ class WCCDC_Admin {
 			/*Genera richiesta certificato .der*/
             echo '<h3>' . esc_html__( 'Richiedi un certificato', 'ilghera-carta-della-cultura-for-woocommerce' ) . wp_kses_post( $this->get_go_premium() ) . '</h3>';
 			echo '<p class="description">' . esc_html__( 'Con questo strumento puoi generare un file .der necessario per richiedere il tuo certificato su Carta della Cultura.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
+			echo '<p class="description">' . esc_html__( 'Il file .der scaricato ha già come nome il codice fiscale dell\'esercente: caricalo sul portale così com\'è, senza rinominarlo.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
 
 			echo '<form id="generate-certificate-request" method="post" class="one-of" enctype="multipart/form-data" action="">';
 				echo '<table class="form-table wccdc-table">';
@@ -674,15 +565,10 @@ class WCCDC_Admin {
 						echo '</td>';
 					echo '</tr>';
 
-					echo '<th scope="row">' . esc_html__( 'Nome', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
+					echo '<th scope="row">' . esc_html__( 'Codice fiscale dell\'esercente', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
 						echo '<td>';
-							echo '<input type="text" name="commonName" placeholder="Es. Franco Bianchi" disabled>';
-						echo '</td>';
-					echo '</tr>';
-
-					echo '<th scope="row">' . esc_html__( 'Email', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</th>';
-						echo '<td>';
-							echo '<input type="email" name="emailAddress" placeholder="Es. franco.bianchi@taldeitali.it" disabled>';
+							echo '<input type="text" name="commonName" placeholder="Es. 01234567890" pattern="(\d{11}|[A-Za-z0-9]{16})" disabled>';
+							echo '<p class="description">' . esc_html__( 'Lo stesso codice fiscale con cui l\'esercente è registrato sul portale. Per le società di solito coincide con la partita IVA, per le ditte individuali è il codice fiscale del titolare.', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
 						echo '</td>';
 					echo '</tr>';
 
@@ -694,8 +580,6 @@ class WCCDC_Admin {
 
 					echo '<th scope="row"></th>';
 						echo '<td>';
-						wp_nonce_field( 'wccdc-generate-der', 'wccdc-generate-der-nonce' );
-						echo '<input type="hidden" name="wccdc-generate-der-hidden" value="1">';
 						echo '<input type="submit" name="generate-der" class="button-primary wccdc-button generate-der" value="' . esc_attr__( 'Scarica file .der', 'ilghera-carta-della-cultura-for-woocommerce' ) . '" disabled>';
 						echo '</td>';
 					echo '</tr>';
@@ -718,9 +602,6 @@ class WCCDC_Admin {
 							echo '<input type="file" accept=".cer" name="wccdc-cert" class="wccdc-cert" disabled>';
 							echo '<p class="description">' . esc_html__( 'Carica il file .cer ottenuto da Carta della Cultura per procedere', 'ilghera-carta-della-cultura-for-woocommerce' ) . '</p>';
 
-							wp_nonce_field( 'wccdc-generate-certificate', 'wccdc-gen-certificate-nonce' );
-
-							echo '<input type="hidden" name="wccdc-gen-certificate-hidden" value="1">';
 							echo '<input type="submit" class="button-primary wccdc-button" value="' . esc_html__( 'Genera certificato', 'ilghera-carta-della-cultura-for-woocommerce' ) . '" disabled>';
 
 						echo '</td>';
@@ -1150,65 +1031,6 @@ class WCCDC_Admin {
 
 			update_option( 'wccdc-premium-key', $premium_key );
 
-		}
-
-		if ( isset( $_POST['wccdc-gen-certificate-hidden'], $_POST['wccdc-gen-certificate-nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wccdc-gen-certificate-nonce'] ) ), 'wccdc-generate-certificate' ) ) {
-
-			/*Salvataggio file .cer*/
-			if ( isset( $_FILES['wccdc-cert']['name'] ) ) {
-
-				$file_name = sanitize_text_field( wp_unslash( $_FILES['wccdc-cert']['name'] ) );
-				$info      = isset( $_FILES['wccdc-cert']['name'] ) ? pathinfo( $file_name ) : null;
-				$name      = isset( $info['basename'] ) ? sanitize_file_name( $info['basename'] ) : null;
-
-				if ( $info ) {
-
-					if ( 'cer' === $info['extension'] ) {
-
-						if ( isset( $_FILES['wccdc-cert']['tmp_name'] ) ) {
-
-							$tmp_name = sanitize_text_field( wp_unslash( $_FILES['wccdc-cert']['tmp_name'] ) );
-
-							global $wp_filesystem;
-							if ( empty( $wp_filesystem ) ) {
-								require_once ABSPATH . 'wp-admin/includes/file.php';
-								WP_Filesystem();
-							}
-							$wp_filesystem->move( $tmp_name, WCCDC_PRIVATE . $name, true );
-
-						}
-
-						/*Conversione da .cer a .pem*/
-						$certificate_ca_cer         = WCCDC_PRIVATE . $name;
-						$certificate_ca_cer_content = file_get_contents( $certificate_ca_cer );
-						$certificate_ca_pem_content = '-----BEGIN CERTIFICATE-----' . PHP_EOL
-							. chunk_split( base64_encode( $certificate_ca_cer_content ), 64, PHP_EOL )
-							. '-----END CERTIFICATE-----' . PHP_EOL;
-						$certificate_ca_pem         = WCCDC_PRIVATE . 'files/wccdc-cert.pem';
-						file_put_contents( $certificate_ca_pem, $certificate_ca_pem_content );
-
-						/*Preparo i file necessari*/
-						$pem     = openssl_x509_read( file_get_contents( WCCDC_PRIVATE . 'files/wccdc-cert.pem' ) );
-						$get_key = file_get_contents( WCCDC_PRIVATE . 'files/key.der' );
-
-						/*Richiamo la passphrase dal db*/
-						$wccdc_password = base64_decode( get_option( 'wccdc-password' ) );
-
-						$key = array( $get_key, $wccdc_password );
-
-						openssl_pkcs12_export_to_file( $pem, WCCDC_PRIVATE . 'files/wccdc-cert.p12', $key, $wccdc_password );
-
-						/*Preparo i file necessari*/
-						openssl_pkcs12_read( file_get_contents( WCCDC_PRIVATE . 'files/wccdc-cert.p12' ), $p12, $wccdc_password );
-
-						/*Creo il certificato*/
-						file_put_contents( WCCDC_PRIVATE . 'wccdc-certificate.pem', $p12['cert'] . $key[0] );
-
-					} else {
-						add_action( 'admin_notices', array( $this, 'not_valid_certificate' ) );
-					}
-				}
-			}
 		}
 
 		if ( isset( $_POST['wccdc-certificate-hidden'], $_POST['wccdc-certificate-nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wccdc-certificate-nonce'] ) ), 'wccdc-upload-certificate' ) ) {
