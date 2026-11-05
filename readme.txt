@@ -1,11 +1,11 @@
 === ilGhera Carta della Cultura for WooCommerce ===
 Contributors: ghera74
 Tags: woocommerce, carta della cultura, payment gateway, bonus cultura, checkout
-Version: 1.0.7
-Stable tag: 1.0.7
+Version: 1.0.8
+Stable tag: 1.0.8
 Requires at least: 5.0
 Tested up to: 7.1
-WC tested up to: 11.2.1
+WC tested up to: 11.2.2
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -69,6 +69,11 @@ This plugin sends data to an external service, like the categories and the price
 
 
 == Changelog ==
+
+= 1.0.8 =
+Data di rilascio: 5 Novembre, 2026
+
+    * Compatibilità: WooCommerce 11.2.2
 
 = 1.0.7 =
 Data di rilascio: 29 Ottobre, 2026
